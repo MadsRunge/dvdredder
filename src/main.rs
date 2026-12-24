@@ -84,6 +84,7 @@ impl Screen {
     fn show(&mut self, event: Event) {
         match event {
             Event::Waiting => say("Sæt en dvd i. Skriv q og tryk Enter for at slutte."),
+            Event::Reading => say("Læser disken ..."),
             Event::Copying {
                 number,
                 done,
@@ -97,8 +98,8 @@ impl Screen {
                     return;
                 }
                 let name = disc_name(number);
-                let left = clock(seconds_left);
-                let line = format!("{name}: {percent} % kopieret, ca. {left} tilbage");
+                let left = seconds_left.map(|s| format!(", ca. {} tilbage", clock(s)));
+                let line = format!("{name}: {percent} % kopieret{}", left.unwrap_or_default());
                 if live {
                     print!("\r\x1b[K{line}");
                     let _ = io::stdout().flush();

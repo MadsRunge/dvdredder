@@ -7,8 +7,8 @@ use crate::{
 };
 use eframe::egui::{
     self, Align, Button, CentralPanel, Color32, CornerRadius, FontData, FontDefinitions,
-    FontFamily, Frame, Id, Layout, Margin, Modal, Panel, ProgressBar, RichText, ScrollArea, Stroke,
-    TextStyle, Ui, ViewportCommand,
+    FontFamily, Frame, Id, Layout, Margin, Modal, Panel, ProgressBar, RichText, ScrollArea, Sense,
+    Stroke, TextStyle, Ui, ViewportCommand,
 };
 use std::{
     fs,
@@ -29,10 +29,14 @@ pub enum Drive {
     #[default]
     Idle,
     Waiting,
+    /// Disken bliver genkendt.
+    Reading,
     Copying {
         number: u32,
         fraction: f32,
-        seconds_left: f64,
+        seconds_left: Option<f64>,
+        /// Der er ikke læst noget nyt i et stykke tid.
+        stuck: bool,
     },
     /// Disken er kopieret og bliver skubbet ud.
     Ejecting {
@@ -43,8 +47,8 @@ pub enum Drive {
 #[derive(Debug, Default)]
 pub struct View {
     pub drive: Drive,
-    /// Diske, der er ved at blive til video, med hvor langt de er.
-    pub converting: Vec<(u32, f32)>,
+    /// Diske, der skal laves til video. `None` betyder, at de står i kø.
+    pub converting: Vec<(u32, Option<f32>)>,
     pub discs: Vec<Entry>,
     /// Den seneste besked til brugeren.
     pub message: Option<String>,
@@ -54,28 +58,32 @@ impl View {
     pub fn apply(&mut self, event: Event) {
         match event {
             Event::Waiting => self.drive = Drive::Waiting,
+            Event::Reading => {
+                self.message = None;
+                self.drive = Drive::Reading;
+            }
             Event::Copying {
                 number,
                 done,
                 total,
                 seconds_left,
             } => {
-                self.message = None;
                 self.drive = Drive::Copying {
                     number,
                     fraction: done as f32 / total.max(1) as f32,
                     seconds_left,
+                    stuck: false,
                 };
             }
             Event::Copied { number, .. } => {
                 self.drive = Drive::Ejecting { number };
-                self.converting.push((number, 0.0));
+                self.converting.push((number, None));
             }
-            Event::Resumed { number } => self.converting.push((number, 0.0)),
+            Event::Resumed { number } => self.converting.push((number, None)),
             Event::Converting { number, fraction } => {
                 for (n, f) in &mut self.converting {
                     if *n == number {
-                        *f = fraction as f32;
+                        *f = Some(fraction as f32);
                     }
                 }
             }
@@ -94,6 +102,7 @@ struct Running {
     control: Arc<Control>,
     events: Receiver<Event>,
     thread: JoinHandle<anyhow::Result<()>>,
+    last_event: Instant,
 }
 
 pub struct App {
@@ -165,17 +174,25 @@ impl App {
             control,
             events,
             thread,
+            last_event: Instant::now(),
         });
     }
 
     fn receive(&mut self) {
-        let Some(running) = &self.running else {
+        let Some(running) = &mut self.running else {
             return;
         };
         // Spørg først, om tråden er slut, så dens sidste hændelser også kommer med.
         let ended = running.thread.is_finished();
         for event in running.events.try_iter() {
+            // Konverteringen kører for sig selv og siger ikke noget om disken.
+            if !matches!(event, Event::Converting { .. }) {
+                running.last_event = Instant::now();
+            }
             self.view.apply(event);
+        }
+        if let Drive::Copying { stuck, .. } = &mut self.view.drive {
+            *stuck = running.last_event.elapsed() > Duration::from_secs(20);
         }
         if ended && let Some(running) = self.running.take() {
             self.view.drive = Drive::Idle;
@@ -226,7 +243,7 @@ impl App {
     fn handle_close(&mut self, ctx: &egui::Context) {
         let busy = matches!(
             self.view.drive,
-            Drive::Copying { .. } | Drive::Ejecting { .. }
+            Drive::Reading | Drive::Copying { .. } | Drive::Ejecting { .. }
         ) || !self.view.converting.is_empty();
         if ctx.input(|i| i.viewport().close_requested()) && busy && !self.may_close {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -313,22 +330,24 @@ pub enum Run {
 /// Tegner hele vinduet og fortæller, hvad brugeren trykkede på.
 pub fn show(ui: &mut Ui, view: &View, run: Run, root: &Path, keep: bool) -> Option<Action> {
     let mut action = None;
-    let side = Margin::symmetric(24, 14);
+    // egui maler ikke selv vinduets bund.
+    let background = Frame::new().fill(ui.visuals().panel_fill);
     Panel::bottom("valg")
-        .frame(Frame::new().inner_margin(side))
+        .frame(background.inner_margin(Margin::symmetric(24, 16)))
         .show(ui, |ui| {
             ui.add_enabled_ui(run == Run::Off, |ui| {
-                ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                split(
+                    ui,
+                    |ui| {
                         if ui.button("Skift mappe …").clicked() {
                             action = Some(Action::ChooseFolder);
                         }
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            let text = format!("Gemmes i {}", short_path(root));
-                            ui.add(egui::Label::new(text).truncate());
-                        });
-                    });
-                });
+                    },
+                    |ui| {
+                        let text = format!("Gemmes i {}", short_path(root));
+                        ui.add(egui::Label::new(text).truncate());
+                    },
+                );
                 let mut keep = keep;
                 let text = "Gem også videoen i original kvalitet (fylder ca. det dobbelte)";
                 if ui.checkbox(&mut keep, text).changed() {
@@ -337,86 +356,141 @@ pub fn show(ui: &mut Ui, view: &View, run: Run, root: &Path, keep: bool) -> Opti
             });
         });
     CentralPanel::default()
-        .frame(Frame::new().inner_margin(Margin::symmetric(24, 20)))
+        .frame(background.inner_margin(Margin {
+            left: 24,
+            right: 24,
+            top: 20,
+            bottom: 0,
+        }))
         .show(ui, |ui| {
             drive_card(ui, view, run, &mut action);
-            ui.add_space(18.0);
+            ui.add_space(20.0);
             ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 if !view.converting.is_empty() {
                     heading(ui, "Laver video");
-                    for (number, fraction) in &view.converting {
-                        converting_row(ui, *number, *fraction);
-                    }
-                    ui.add_space(18.0);
+                    card(ui, |ui| {
+                        for (i, (number, fraction)) in view.converting.iter().enumerate() {
+                            if i > 0 {
+                                ui.separator();
+                            }
+                            converting_row(ui, *number, *fraction);
+                        }
+                    });
+                    ui.add_space(20.0);
                 }
                 heading(ui, "Dine diske");
-                if view.discs.is_empty() {
-                    ui.weak("Her kommer diskene, når de er færdige.");
-                }
-                for entry in view.discs.iter().rev() {
-                    disc_row(ui, entry, root, &mut action);
-                }
+                card(ui, |ui| {
+                    if view.discs.is_empty() {
+                        ui.weak("Her kommer diskene, når de er færdige.");
+                    }
+                    for (i, entry) in view.discs.iter().rev().enumerate() {
+                        if i > 0 {
+                            ui.separator();
+                        }
+                        disc_row(ui, entry, root, &mut action);
+                    }
+                });
+                ui.add_space(20.0);
             });
         });
     action
 }
 
+/// En lys flade, der samler det, der hører sammen.
+fn card(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
+    let visuals = ui.visuals();
+    Frame::new()
+        .fill(card_fill(ui))
+        .stroke(Stroke::new(
+            1.0,
+            visuals.widgets.noninteractive.bg_stroke.color,
+        ))
+        .corner_radius(12)
+        .inner_margin(16)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            content(ui);
+        });
+}
+
+/// Noget fast til højre og resten af linjen til venstre.
+fn split(ui: &mut Ui, right: impl FnOnce(&mut Ui), left: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            right(ui);
+            ui.with_layout(Layout::top_down(Align::Min), left);
+        });
+    });
+}
+
 fn drive_card(ui: &mut Ui, view: &View, run: Run, action: &mut Option<Action>) {
     let (title, detail) = drive_text(view.drive, run);
-    Frame::new()
-        .fill(ui.visuals().faint_bg_color)
-        .corner_radius(12)
-        .inner_margin(20)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    match run {
-                        Run::Off => {
-                            let text = RichText::new("Start").color(Color32::WHITE).strong();
-                            let button = Button::new(text)
-                                .fill(accent(ui))
-                                .min_size(egui::vec2(96.0, 36.0));
-                            if ui.add(button).clicked() {
-                                *action = Some(Action::Start);
-                            }
-                        }
-                        Run::On | Run::Stopping => {
-                            let button = Button::new("Stop").min_size(egui::vec2(96.0, 36.0));
-                            if ui.add_enabled(run == Run::On, button).clicked() {
-                                *action = Some(Action::Stop);
-                            }
-                        }
+    card(ui, |ui| {
+        split(
+            ui,
+            |ui| {
+                let size = egui::vec2(96.0, 36.0);
+                if run == Run::Off {
+                    let text = RichText::new("Start").color(Color32::WHITE).strong();
+                    let button = Button::new(text).fill(accent(ui)).min_size(size);
+                    if ui.add(button).clicked() {
+                        *action = Some(Action::Start);
                     }
-                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                        ui.label(RichText::new(title).size(22.0).strong());
-                        ui.label(detail);
-                    });
-                });
-            });
-            if let Drive::Copying { fraction, .. } = view.drive {
-                ui.add_space(12.0);
+                } else if run == Run::On && ui.add(Button::new("Stop").min_size(size)).clicked() {
+                    *action = Some(Action::Stop);
+                }
+            },
+            |ui| {
+                ui.label(RichText::new(title).size(22.0).strong());
+                ui.label(detail);
+            },
+        );
+        match view.drive {
+            Drive::Copying {
+                fraction,
+                stuck: false,
+                ..
+            } if fraction > 0.0 && fraction < 1.0 => {
+                ui.add_space(10.0);
                 bar(ui, fraction);
             }
-            if let Some(message) = &view.message {
+            Drive::Reading | Drive::Copying { .. } => {
                 ui.add_space(10.0);
-                ui.colored_label(warning(ui), message);
+                busy_bar(ui);
             }
-        });
+            _ => {}
+        }
+        if let Some(message) = &view.message {
+            ui.add_space(8.0);
+            ui.colored_label(warning(ui), message);
+        }
+    });
 }
 
 fn drive_text(drive: Drive, run: Run) -> (String, String) {
     let stopping = run == Run::Stopping;
     match drive {
+        Drive::Reading => ("Læser disken".into(), "Det kan tage et øjeblik.".into()),
         Drive::Copying {
             number,
             fraction,
             seconds_left,
+            stuck,
         } => {
-            let detail = if fraction >= 1.0 {
+            let mut detail = if fraction >= 1.0 {
                 "Prøver ridsede steder igen. Det kan tage op til et kvarter.".into()
             } else {
-                format!("{:.0} %, {}", fraction * 100.0, time_left(seconds_left))
+                let mut parts = vec![format!("{:.0} %", fraction * 100.0)];
+                if stuck {
+                    parts.push("et svært sted på disken, det kan tage nogle minutter".into());
+                } else if let Some(seconds) = seconds_left {
+                    parts.push(time_left(seconds));
+                }
+                parts.join(", ")
             };
+            if stopping {
+                detail += "\nStopper, når disken er kopieret, og videoerne er færdige.";
+            }
             (format!("Kopierer {}", disc_name(number)), detail)
         }
         _ if stopping => (
@@ -445,58 +519,59 @@ fn time_left(seconds: f64) -> String {
     }
 }
 
-fn converting_row(ui: &mut Ui, number: u32, fraction: f32) {
-    ui.horizontal(|ui| {
-        ui.label(disc_name(number));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if fraction > 0.0 {
-                ui.weak(format!("{:.0} %", fraction * 100.0));
-            } else {
-                ui.weak("I kø");
-            }
-        });
-    });
-    if fraction > 0.0 {
+fn converting_row(ui: &mut Ui, number: u32, fraction: Option<f32>) {
+    split(
+        ui,
+        |ui| {
+            match fraction {
+                Some(f) => ui.label(format!("{:.0} %", f * 100.0)),
+                None => ui.weak("I kø"),
+            };
+        },
+        |ui| {
+            ui.strong(disc_name(number));
+        },
+    );
+    if let Some(fraction) = fraction {
         bar(ui, fraction);
     }
-    ui.add_space(8.0);
 }
 
 fn disc_row(ui: &mut Ui, entry: &Entry, root: &Path, action: &mut Option<Action>) {
     let name = disc_name(entry.number);
-    ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    let mut detail = Vec::new();
+    if entry.recordings > 0 {
+        detail.push(clock(entry.seconds));
+    }
+    if entry.recordings > 1 {
+        detail.push(format!("{} optagelser", entry.recordings));
+    }
+    if !entry.note.is_empty() {
+        detail.push(entry.note.clone());
+    }
+    split(
+        ui,
+        |ui| {
             let folder = root.join(&name);
             // Er mappen omdøbt eller aldrig lavet, vises den overordnede.
             let folder = if folder.exists() { folder } else { root.into() };
             if ui.button("Vis i Finder").clicked() {
                 *action = Some(Action::Open(folder));
             }
-            ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                ui.horizontal(|ui| {
-                    ui.strong(&name);
-                    let color = match entry.status {
-                        Status::Ok => success(ui),
-                        Status::Check | Status::Failed => warning(ui),
-                        Status::NoVideo | Status::Protected => ui.visuals().weak_text_color(),
-                    };
-                    ui.colored_label(color, status_text(entry.status));
-                });
-                let mut detail = Vec::new();
-                if entry.recordings > 0 {
-                    detail.push(clock(entry.seconds));
-                }
-                if entry.recordings > 1 {
-                    detail.push(format!("{} optagelser", entry.recordings));
-                }
-                if !entry.note.is_empty() {
-                    detail.push(entry.note.clone());
-                }
-                ui.add(egui::Label::new(RichText::new(detail.join(", ")).weak()).wrap());
+        },
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.strong(&name);
+                let color = match entry.status {
+                    Status::Ok => success(ui),
+                    Status::Check | Status::Failed => warning(ui),
+                    Status::NoVideo | Status::Protected => ui.visuals().weak_text_color(),
+                };
+                ui.colored_label(color, status_text(entry.status));
             });
-        });
-    });
-    ui.separator();
+            ui.add(egui::Label::new(RichText::new(detail.join(", ")).weak()).wrap());
+        },
+    );
 }
 
 fn status_text(status: Status) -> &'static str {
@@ -523,10 +598,32 @@ fn bar(ui: &mut Ui, fraction: f32) {
     });
 }
 
+/// En bjælke, der bevæger sig, når vi arbejder uden at vide, hvor langt vi er.
+fn busy_bar(ui: &mut Ui) {
+    let size = egui::vec2(ui.available_width(), 8.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let track = ui.visuals().widgets.inactive.weak_bg_fill;
+    ui.painter().rect_filled(rect, 4.0, track);
+    let phase = (ui.input(|i| i.time) * 1.6).sin() as f32 * 0.5 + 0.5;
+    let width = rect.width() * 0.3;
+    let left = rect.left() + (rect.width() - width) * phase;
+    let part = egui::Rect::from_min_size(egui::pos2(left, rect.top()), egui::vec2(width, 8.0));
+    ui.painter().rect_filled(part, 4.0, accent(ui));
+    ui.ctx().request_repaint();
+}
+
 fn short_path(path: &Path) -> String {
     match std::env::home_dir().and_then(|h| path.strip_prefix(h).ok().map(Path::to_path_buf)) {
         Some(rest) => format!("~/{}", rest.display()),
         None => path.display().to_string(),
+    }
+}
+
+fn card_fill(ui: &Ui) -> Color32 {
+    if ui.visuals().dark_mode {
+        Color32::from_gray(38)
+    } else {
+        Color32::WHITE
     }
 }
 
@@ -572,6 +669,12 @@ pub fn style(ctx: &egui::Context) {
         }
         let dark = style.visuals.dark_mode;
         style.visuals.weak_text_color = Some(Color32::from_gray(if dark { 170 } else { 95 }));
+        style.visuals.panel_fill = Color32::from_gray(if dark { 24 } else { 243 });
+        style.visuals.widgets.noninteractive.bg_stroke.color =
+            Color32::from_gray(if dark { 58 } else { 220 });
+        // Brødtekst skal kunne læses uden anstrengelse.
+        style.visuals.widgets.noninteractive.fg_stroke.color =
+            Color32::from_gray(if dark { 215 } else { 50 });
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
         style.spacing.button_padding = egui::vec2(12.0, 6.0);
         let widgets = &mut style.visuals.widgets;
@@ -582,7 +685,5 @@ pub fn style(ctx: &egui::Context) {
         ] {
             w.corner_radius = CornerRadius::same(7);
         }
-        let line = widgets.noninteractive.bg_stroke.color;
-        widgets.noninteractive.bg_stroke = Stroke::new(1.0, line);
     });
 }

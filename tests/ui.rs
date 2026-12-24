@@ -77,7 +77,7 @@ fn busy() -> View {
         number: 6,
         done: 43,
         total: 100,
-        seconds_left: 340.0,
+        seconds_left: Some(340.0),
     });
     v
 }
@@ -85,29 +85,29 @@ fn busy() -> View {
 #[test]
 fn start_and_stop_follow_the_state() {
     let (mut h, actions) = window(View::default(), Run::Off, egui::Theme::Light);
-    h.run();
+    h.run_steps(4);
     h.get_by_label("Start").click();
-    h.run();
+    h.run_steps(4);
     assert_eq!(*actions.borrow(), [Action::Start]);
 
     let (mut h, actions) = window(busy(), Run::On, egui::Theme::Light);
-    h.run();
+    h.run_steps(4);
     assert!(h.query_by_label("Start").is_none());
     h.get_by_label("Skift mappe …").click();
-    h.run();
+    h.run_steps(4);
     assert!(
         actions.borrow().is_empty(),
         "mappen er låst, mens der arbejdes"
     );
     h.get_by_label("Stop").click();
-    h.run();
+    h.run_steps(4);
     assert_eq!(*actions.borrow(), [Action::Stop]);
 }
 
 #[test]
 fn copying_shows_disc_and_time_left() {
     let (mut h, _) = window(busy(), Run::On, egui::Theme::Light);
-    h.run();
+    h.run_steps(4);
     h.get_by_label("Kopierer DVD 006");
     h.get_by_label("43 %, ca. 6 min. tilbage");
     h.get_by_label("62 %");
@@ -115,10 +115,31 @@ fn copying_shows_disc_and_time_left() {
 }
 
 #[test]
+fn a_slow_start_never_looks_dead() {
+    let mut v = View::default();
+    v.apply(Event::Reading);
+    let (mut h, _) = window(v, Run::On, egui::Theme::Light);
+    h.run_steps(4);
+    h.get_by_label("Læser disken");
+
+    let mut v = View::default();
+    v.apply(Event::Copying {
+        number: 3,
+        done: 0,
+        total: 100,
+        seconds_left: None,
+    });
+    let (mut h, _) = window(v, Run::Stopping, egui::Theme::Light);
+    h.run_steps(4);
+    h.get_by_label("Kopierer DVD 003");
+    h.get_by_label_contains("Stopper, når disken er kopieret");
+}
+
+#[test]
 fn a_finished_disc_moves_from_the_queue_to_the_list() {
     let mut v = busy();
     v.apply(Event::Finished(entry(4, Status::Ok, 1, "")));
-    assert_eq!(v.converting, [(5, 0.0)]);
+    assert_eq!(v.converting, [(5, None)]);
     assert_eq!(v.discs.last().unwrap().number, 4);
 }
 
@@ -128,13 +149,32 @@ fn a_problem_stays_visible_until_the_next_copy() {
     v.apply(Event::Note("Disken er helt tom".into()));
     v.apply(Event::Waiting);
     assert_eq!(v.message.as_deref(), Some("Disken er helt tom"));
+    v.apply(Event::Reading);
     v.apply(Event::Copying {
         number: 1,
         done: 0,
         total: 9,
-        seconds_left: 0.0,
+        seconds_left: Some(0.0),
     });
     assert_eq!(v.message, None);
+}
+
+/// Vinduet har ingen baggrund i sig selv. Maler vi den ikke, bliver den sort,
+/// og så er mørk tekst ulæselig.
+#[test]
+fn the_whole_window_has_a_background() {
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(620.0, 640.0))
+        .wgpu()
+        .build_ui(|ui| {
+            ui.visuals_mut().panel_fill = egui::Color32::from_rgb(255, 0, 255);
+            show(ui, &View::default(), Run::Off, Path::new("/film"), true);
+        });
+    h.run_steps(4);
+    let image = h.render().unwrap();
+    for y in [400, 620] {
+        assert_eq!(image.get_pixel(310, y).0, [255, 0, 255, 255], "ved y={y}");
+    }
 }
 
 /// Billeder til at se på: `cargo test --test ui -- --ignored`
@@ -148,7 +188,17 @@ fn draw_every_state() {
         v.apply(Event::Note("Disken er allerede taget som DVD 001".into()));
         v
     };
-    let states: [(&str, View, Run, egui::Theme); 4] = [
+    let stuck = View {
+        drive: Drive::Copying {
+            number: 3,
+            fraction: 0.0,
+            seconds_left: None,
+            stuck: true,
+        },
+        ..busy()
+    };
+    let states: [(&str, View, Run, egui::Theme); 5] = [
+        ("svaert-sted", stuck, Run::Stopping, egui::Theme::Light),
         ("klar", View::default(), Run::Off, egui::Theme::Light),
         ("venter", waiting(), Run::On, egui::Theme::Dark),
         ("i-gang", busy(), Run::On, egui::Theme::Light),
@@ -156,7 +206,7 @@ fn draw_every_state() {
     ];
     for (name, view, run, theme) in states {
         let (mut h, _) = window(view, run, theme);
-        h.run();
+        h.run_steps(4);
         let image = h.render().unwrap();
         image.save(format!("target/billeder/{name}.png")).unwrap();
     }

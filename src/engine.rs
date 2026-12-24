@@ -10,6 +10,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use std::{
+    collections::VecDeque,
     fs::{self, File, TryLockError},
     path::{Path, PathBuf},
     process::Command,
@@ -26,11 +27,14 @@ use std::{
 pub enum Event {
     /// Drevet er klar til den næste disk.
     Waiting,
+    /// En disk er sat i og bliver genkendt.
+    Reading,
     Copying {
         number: u32,
         done: u64,
         total: u64,
-        seconds_left: f64,
+        /// `None`, til farten er kendt.
+        seconds_left: Option<f64>,
     },
     /// Disken er kopieret, og videoen står i kø.
     Copied {
@@ -167,6 +171,7 @@ impl Engine<'_> {
             let Some(media) = self.wait_for_disc()? else {
                 break;
             };
+            (self.report)(Event::Reading);
             match self.take_disc(&media) {
                 Ok(Some(job)) => queue.send(job).context("konverteringen er stoppet")?,
                 Ok(None) => {}
@@ -229,21 +234,23 @@ impl Engine<'_> {
         fs::create_dir_all(&work)?;
         let temp = work.join("raa.partial");
         let file = File::create(&temp)?;
-        let started = Instant::now();
+        let mut pace = Pace::default();
         let mut shown = None;
         let mut progress = |done: u64, total: u64| {
+            let seconds_left = pace.seconds_left(Instant::now(), done, total);
             let permille = done * 1000 / total.max(1);
             if shown != Some(permille) {
                 shown = Some(permille);
-                let pace = started.elapsed().as_secs_f64() / done.max(1) as f64;
                 (self.report)(Event::Copying {
                     number,
                     done,
                     total,
-                    seconds_left: pace * (total - done) as f64,
+                    seconds_left,
                 });
             }
         };
+        // Det første stykke kan være ridset og tage minutter, så meld med det samme.
+        progress(0, ranges.iter().map(Range::len).sum());
         let copied = rescue::copy(&disc, &ranges, &file, self.options.retry, &mut progress);
         let bad = match copied {
             Ok(bad) => bad,
@@ -351,6 +358,30 @@ impl Engine<'_> {
         }
         (self.report)(Event::Finished(entry.clone()));
         Some(entry)
+    }
+}
+
+/// Beregner resttiden ud fra farten det seneste halve minut, så et langsomt
+/// sted på disken ikke ødelægger skønnet for resten.
+#[derive(Default)]
+pub struct Pace {
+    samples: VecDeque<(Instant, u64)>,
+}
+
+impl Pace {
+    const WINDOW: Duration = Duration::from_secs(30);
+
+    pub fn seconds_left(&mut self, now: Instant, done: u64, total: u64) -> Option<f64> {
+        self.samples.push_back((now, done));
+        while self.samples.len() > 2 && now - self.samples[1].0 >= Self::WINDOW {
+            self.samples.pop_front();
+        }
+        let (since, before) = *self.samples.front()?;
+        let elapsed = (now - since).as_secs_f64();
+        if done <= before || elapsed < 3.0 {
+            return None;
+        }
+        Some(elapsed / (done - before) as f64 * (total - done) as f64)
     }
 }
 

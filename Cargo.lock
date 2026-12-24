@@ -897,6 +897,7 @@ dependencies = [
  "clap",
  "eframe",
  "egui_kittest",
+ "image",
  "rfd",
  "serde",
  "serde_json",
