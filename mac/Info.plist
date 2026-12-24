@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Dvdredder</string>
+  <key>CFBundleDisplayName</key><string>Dvdredder</string>
+  <key>CFBundleIdentifier</key><string>io.github.madsrunge.dvdredder</string>
+  <key>CFBundleExecutable</key><string>dvdredder-app</string>
+  <key>CFBundleIconFile</key><string>ikon</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleDevelopmentRegion</key><string>da</string>
+  <key>LSMinimumSystemVersion</key><string>12.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>

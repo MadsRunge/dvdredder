@@ -5,27 +5,35 @@ de aldrig er blevet finaliseret. Der skrives aldrig til diskene.
 
 ## Brug
 
+Installér ffmpeg og Rust, og byg appen:
+
 ```bash
-./target/release/dvdredder
+brew install ffmpeg rust
 ```
 
-1. Sæt en dvd i. Siger macOS, at den er tom, så klik på **Ignorer**.
+```bash
+./mac/installer.sh
+```
+
+Åbn derefter **Dvdredder** fra `~/Applications` eller med Spotlight.
+
+1. Tryk **Start**, og sæt en dvd i. Siger macOS, at den er tom, så klik på **Ignorer**.
 2. Vent, til disken skubbes ud, og sæt den næste i. Videoen laves færdig i baggrunden.
-3. Skriv `q` og tryk Enter for at slutte.
+3. Tryk **Stop**, når der ikke er flere. De sidste videoer bliver gjort færdige.
 
 Bliver programmet afbrudt, fortsætter det med de kopierede diske næste gang.
 En disk, der kun var halvt kopieret, skal sættes i igen.
 
 ## Resultatet
 
-Alt ligger i `~/Movies/DVD-videoer`:
+Alt ligger i `~/Movies/DVD-videoer`, eller den mappe du vælger i appen:
 
 - `DVD 001/DVD 001.mp4`: til at se. Har disken flere optagelser, får hver sin fil.
 - `DVD 001/DVD 001 (original).mpg`: videoen i original kvalitet.
 - `DVD 001/DVD 001 - billeder.jpg`: ni billeder, så man kan se, hvad der er på disken.
 - `oversigt.csv`: alle diske med status.
 
-Mapperne må gerne omdøbes.
+Appen viser den overordnede mappe, hvis du omdøber en af dem.
 
 | Status | Betydning |
 |---|---|
@@ -35,7 +43,13 @@ Mapperne må gerne omdøbes.
 | KOPIBESKYTTET | Købt film, sprunget over |
 | FEJL | Se bemærkningen. Den rå kopi ligger i `.arbejde` og prøves igen næste gang |
 
-## Valg
+## Fra terminalen
+
+Samme program uden vindue. Skriv `q` og tryk Enter for at slutte.
+
+```bash
+cargo run --release
+```
 
 | Valg | Virkning |
 |---|---|
@@ -48,9 +62,12 @@ Mapperne må gerne omdøbes.
 
 ## Udvikling
 
-Kræver Rust og ffmpeg (`brew install rust ffmpeg`).
-
 ```bash
 cargo test
-cargo build --release
+```
+
+Billeder af vinduet i alle tilstande, lagt i `target/billeder`:
+
+```bash
+cargo test --test ui -- --ignored
 ```

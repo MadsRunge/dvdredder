@@ -1,8 +1,12 @@
 pub mod catalog;
 pub mod drive;
+pub mod engine;
 pub mod pipeline;
 pub mod recordings;
 pub mod rescue;
+pub mod settings;
+pub mod tools;
+pub mod ui;
 
 /// En dvd-sektor er altid 2048 bytes.
 pub const SECTOR: usize = 2048;

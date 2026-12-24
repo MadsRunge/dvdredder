@@ -72,7 +72,7 @@ fn frame_rate(p: &Path) -> String {
 fn each_recording_becomes_a_playable_mp4_with_its_original() {
     let t = tempfile::tempdir().unwrap();
     let (raw, n) = fake_disc(t.path());
-    let e = process(&job(n, vec![]), &raw, t.path(), true).unwrap();
+    let e = process(&job(n, vec![]), &raw, t.path(), true, &mut |_| true).unwrap();
     assert_eq!((e.status, e.recordings), (Status::Ok, 2), "{}", e.note);
     let d = t.path().join("DVD 007");
     for (i, want) in [(1, 8.0), (2, 5.0)] {
@@ -98,7 +98,7 @@ fn each_recording_becomes_a_playable_mp4_with_its_original() {
 fn originals_can_be_left_out() {
     let t = tempfile::tempdir().unwrap();
     let (raw, n) = fake_disc(t.path());
-    process(&job(n, vec![]), &raw, t.path(), false).unwrap();
+    process(&job(n, vec![]), &raw, t.path(), false, &mut |_| true).unwrap();
     let names: Vec<_> = fs::read_dir(t.path().join("DVD 007"))
         .unwrap()
         .map(|f| f.unwrap().file_name().into_string().unwrap())
@@ -110,7 +110,14 @@ fn originals_can_be_left_out() {
 fn damage_inside_a_recording_is_flagged_and_keeps_the_original() {
     let t = tempfile::tempdir().unwrap();
     let (raw, n) = fake_disc(t.path());
-    let e = process(&job(n, vec![Range::new(1100, 1116)]), &raw, t.path(), false).unwrap();
+    let e = process(
+        &job(n, vec![Range::new(1100, 1116)]),
+        &raw,
+        t.path(),
+        false,
+        &mut |_| true,
+    )
+    .unwrap();
     assert_eq!((e.status, e.bad_sectors), (Status::Check, 16));
     assert!(
         t.path()
@@ -123,7 +130,14 @@ fn damage_inside_a_recording_is_flagged_and_keeps_the_original() {
 fn damage_in_empty_space_is_not_a_problem() {
     let t = tempfile::tempdir().unwrap();
     let (raw, n) = fake_disc(t.path());
-    let e = process(&job(n, vec![Range::new(1000, 1008)]), &raw, t.path(), false).unwrap();
+    let e = process(
+        &job(n, vec![Range::new(1000, 1008)]),
+        &raw,
+        t.path(),
+        false,
+        &mut |_| true,
+    )
+    .unwrap();
     assert_eq!(e.status, Status::Ok);
 }
 
@@ -132,7 +146,7 @@ fn a_disc_without_video_is_reported_as_such() {
     let t = tempfile::tempdir().unwrap();
     let raw = t.path().join("raa.bin");
     fs::write(&raw, vec![0; 100 * 2048]).unwrap();
-    let e = process(&job(100, vec![]), &raw, t.path(), true).unwrap();
+    let e = process(&job(100, vec![]), &raw, t.path(), true, &mut |_| true).unwrap();
     assert_eq!((e.status, e.recordings), (Status::NoVideo, 0));
 }
 
@@ -165,4 +179,27 @@ fn the_catalog_remembers_discs_and_writes_a_readable_list() {
     let list = fs::read_to_string(t.path().join("oversigt.csv")).unwrap();
     assert_eq!(list.lines().count(), 3);
     assert!(list.contains("DVD 001;OK;1;4:00:24;0;"), "{list}");
+}
+
+#[test]
+fn progress_is_reported_and_a_cancelled_job_leaves_no_video() {
+    let t = tempfile::tempdir().unwrap();
+    let (raw, n) = fake_disc(t.path());
+    let mut seen = Vec::new();
+    process(&job(n, vec![]), &raw, t.path(), true, &mut |f| {
+        seen.push(f);
+        true
+    })
+    .unwrap();
+    assert!(seen.is_sorted() && *seen.last().unwrap() > 0.95, "{seen:?}");
+
+    let t2 = tempfile::tempdir().unwrap();
+    let e = process(&job(n, vec![]), &raw, t2.path(), true, &mut |f| f == 0.0).unwrap_err();
+    assert!(e.is::<Cancelled>());
+    let left = fs::read_dir(t2.path().join("DVD 007")).unwrap();
+    assert!(
+        !left
+            .into_iter()
+            .any(|f| f.unwrap().path().extension().unwrap() == "mp4")
+    );
 }

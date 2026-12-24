@@ -43,6 +43,13 @@ pub struct Entry {
     pub note: String,
 }
 
+/// `~/Movies/DVD-videoer`
+pub fn default_root() -> PathBuf {
+    std::env::home_dir()
+        .unwrap_or_default()
+        .join("Movies/DVD-videoer")
+}
+
 pub fn disc_name(number: u32) -> String {
     format!("DVD {number:03}")
 }
@@ -72,6 +79,10 @@ impl Catalog {
             root: root.into(),
             entries,
         })
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
     }
 
     pub fn find_done(&self, fingerprint: &str) -> Option<&Entry> {

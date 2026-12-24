@@ -4,14 +4,16 @@ use crate::{
     Range, SECTOR,
     catalog::{Entry, Status, clock, disc_name},
     recordings::{Recording, Scan, Scanner, pack_time},
+    tools,
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
-    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
+    thread,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,8 +26,32 @@ pub struct Job {
     pub bad: Vec<Range>,
 }
 
+/// Brugeren afbrød konverteringen. Den rå kopi er intakt.
+#[derive(Debug)]
+pub struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("afbrudt")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+/// Modtager, hvor stor en del der er færdig, og svarer, om arbejdet skal fortsætte.
+pub type Progress<'a> = &'a mut dyn FnMut(f64) -> bool;
+
 /// Laver videofiler i `root/DVD nnn`. Den rå kopi røres ikke.
-pub fn process(job: &Job, raw: &Path, root: &Path, keep_originals: bool) -> Result<Entry> {
+pub fn process(
+    job: &Job,
+    raw: &Path,
+    root: &Path,
+    keep_originals: bool,
+    progress: Progress,
+) -> Result<Entry> {
+    if !progress(0.0) {
+        bail!(Cancelled);
+    }
     let name = disc_name(job.number);
     let scan = scan(raw)?;
     let mut entry = Entry {
@@ -56,6 +82,8 @@ pub fn process(job: &Job, raw: &Path, root: &Path, keep_originals: bool) -> Resu
         notes.push(format!("{damaged} ulæselige sektorer i videoen"));
     }
 
+    let total: f64 = scan.recordings.iter().map(Recording::seconds).sum();
+    let mut before = 0.0;
     let mut files = Vec::new();
     for (i, recording) in scan.recordings.iter().enumerate() {
         let title = match scan.recordings.len() {
@@ -65,7 +93,10 @@ pub fn process(job: &Job, raw: &Path, root: &Path, keep_originals: bool) -> Resu
         let original = dir.join(format!("{title} (original).mpg"));
         let mp4 = dir.join(format!("{title}.mp4"));
         extract(raw, recording, &original)?;
-        convert(&original, &mp4)?;
+        convert(&original, &mp4, &mut |seconds| {
+            progress(((before + seconds) / total).min(1.0))
+        })?;
+        before += recording.seconds();
         let got = duration(&mp4)?;
         let want = recording.seconds();
         if (got - want).abs() > (want * 0.01).max(3.0) {
@@ -152,23 +183,55 @@ fn extract(raw: &Path, recording: &Recording, to: &Path) -> Result<()> {
 
 /// Dvd'en gemmer 50 halvbilleder i sekundet. `bwdif=1` laver hvert af dem til et
 /// helt billede, så bevægelserne bliver lige så glidende som på et tv.
-fn convert(original: &Path, to: &Path) -> Result<()> {
+fn convert(original: &Path, to: &Path, progress: Progress) -> Result<()> {
     let temp = partial(to);
-    run(Command::new("ffmpeg")
+    let mut child = Command::new(tools::require("ffmpeg")?)
         .args(["-v", "error", "-nostdin", "-y"])
+        .args(["-progress", "pipe:1", "-stats_period", "0.5"])
         .args(["-analyzeduration", "100M", "-probesize", "100M", "-i"])
         .arg(original)
         .args(["-map", "0:v:0", "-map", "0:a:0?", "-vf", "bwdif=1"])
         .args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "19"])
         .args(["-pix_fmt", "yuv420p"])
         .args(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"])
-        .arg(&temp))?;
+        .arg(&temp)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("kunne ikke starte ffmpeg")?;
+    let stdout = child.stdout.take().context("ffmpeg har intet output")?;
+    let mut stderr = child.stderr.take().context("ffmpeg har intet output")?;
+    // Fejl læses i sin egen tråd, så ffmpeg aldrig går i stå på et fuldt rør.
+    let errors = thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = stderr.read_to_end(&mut text);
+        String::from_utf8_lossy(&text).into_owned()
+    });
+    for line in BufReader::new(stdout).lines() {
+        let line = line?;
+        let Some(time) = line.strip_prefix("out_time_us=") else {
+            continue;
+        };
+        // Står som N/A, til det første billede er færdigt.
+        let seconds = time.trim().parse::<f64>().unwrap_or(0.0) / 1e6;
+        if !progress(seconds) {
+            child.kill()?;
+            child.wait()?;
+            fs::remove_file(&temp)?;
+            bail!(Cancelled);
+        }
+    }
+    let status = child.wait()?;
+    let errors = errors.join().unwrap_or_default();
+    if !status.success() {
+        bail!("ffmpeg fejlede: {}", last_lines(&errors));
+    }
     fs::rename(temp, to)?;
     Ok(())
 }
 
 fn duration(video: &Path) -> Result<f64> {
-    let out = run(Command::new("ffprobe")
+    let out = run(Command::new(tools::require("ffprobe")?)
         .args(["-v", "error", "-select_streams", "v:0"])
         .args(["-show_entries", "stream=duration", "-of", "csv=p=0"])
         .arg(video))?;
@@ -181,7 +244,7 @@ fn duration(video: &Path) -> Result<f64> {
 fn contact_sheet(video: &Path, to: &Path) -> Result<()> {
     const IMAGES: u32 = 9;
     let length = duration(video)?;
-    let mut command = Command::new("ffmpeg");
+    let mut command = Command::new(tools::require("ffmpeg")?);
     command.args(["-v", "error", "-nostdin", "-y"]);
     let mut filter = String::new();
     let mut inputs = String::new();
@@ -209,9 +272,13 @@ fn run(command: &mut Command) -> Result<String> {
         .output()
         .with_context(|| format!("kunne ikke starte {program}"))?;
     if !out.status.success() {
-        let error = String::from_utf8_lossy(&out.stderr);
-        let last: Vec<&str> = error.lines().rev().take(3).collect();
-        bail!("{program} fejlede: {}", last.join(" / "));
+        let errors = String::from_utf8_lossy(&out.stderr);
+        bail!("{program} fejlede: {}", last_lines(&errors));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn last_lines(text: &str) -> String {
+    let last: Vec<&str> = text.lines().rev().take(3).collect();
+    last.join(" / ")
 }
