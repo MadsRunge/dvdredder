@@ -3,8 +3,10 @@
 
 /// Kortere stumper end dette er menuer og stillbilleder, ikke optagelser.
 const MIN_SECONDS: f64 = 2.0;
-/// Så langt må uret gå tilbage, uden at det regnes for en ny optagelse.
-const CLOCK_SLACK: f64 = 0.5;
+
+/// En dvd-optagelse har mindst ét navigationspack i sekundet foruden billede og lyd.
+/// Færre betyder løse sektorer, hvis tidskoder tilfældigt ligger langt fra hinanden.
+const MIN_PACKS_PER_SECOND: f64 = 1.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Recording {
@@ -22,12 +24,16 @@ impl Recording {
     pub fn seconds(&self) -> f64 {
         self.last_time - self.first_time
     }
+
+    fn is_film(&self) -> bool {
+        self.seconds() >= MIN_SECONDS && self.packs as f64 >= self.seconds() * MIN_PACKS_PER_SECOND
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct Scan {
     pub recordings: Vec<Recording>,
-    /// Stumper, der er for korte til at være optagelser.
+    /// Stumper, der er for korte eller for spredte til at være optagelser.
     pub dropped: Vec<Recording>,
     pub packs: u64,
     pub scrambled: u64,
@@ -57,10 +63,10 @@ impl Scanner {
         self.scan.packs += 1;
         self.scan.scrambled += u64::from(is_scrambled(sector));
         match &mut self.current {
-            Some(r) if time >= r.last_time - CLOCK_SLACK => {
+            Some(r) if time >= r.last_time => {
                 r.end = position + 1;
                 r.packs += 1;
-                r.last_time = r.last_time.max(time);
+                r.last_time = time;
             }
             _ => {
                 self.close();
@@ -82,7 +88,7 @@ impl Scanner {
 
     fn close(&mut self) {
         if let Some(r) = self.current.take() {
-            if r.seconds() >= MIN_SECONDS {
+            if r.is_film() {
                 self.scan.recordings.push(r);
             } else {
                 self.scan.dropped.push(r);

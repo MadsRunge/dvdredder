@@ -207,14 +207,17 @@ fn convert(original: &Path, to: &Path, progress: Progress) -> Result<()> {
         let _ = stderr.read_to_end(&mut text);
         String::from_utf8_lossy(&text).into_owned()
     });
+    let mut reached: f64 = 0.0;
     for line in BufReader::new(stdout).lines() {
         let line = line?;
         let Some(time) = line.strip_prefix("out_time_us=") else {
             continue;
         };
-        // Står som N/A, til det første billede er færdigt.
-        let seconds = time.trim().parse::<f64>().unwrap_or(0.0) / 1e6;
-        if !progress(seconds) {
+        // ffmpeg skriver N/A, når tiden er ukendt, og tallet kan falde en smule.
+        if let Ok(us) = time.trim().parse::<f64>() {
+            reached = reached.max(us / 1e6);
+        }
+        if !progress(reached) {
             child.kill()?;
             child.wait()?;
             fs::remove_file(&temp)?;

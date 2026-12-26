@@ -19,6 +19,13 @@ fn pack(secs: f64) -> Vec<u8> {
     s
 }
 
+/// En film, der varer fra `from` til `to`, med to packs i sekundet.
+fn film(from: u32, to: u32) -> Vec<Vec<u8>> {
+    (from * 2..=to * 2)
+        .map(|i| pack(f64::from(i) / 2.0))
+        .collect()
+}
+
 fn scan(sectors: impl IntoIterator<Item = Vec<u8>>) -> Scan {
     let mut s = Scanner::default();
     for x in sectors {
@@ -39,31 +46,50 @@ fn reads_the_time_code_of_a_real_pack() {
 
 #[test]
 fn one_continuous_recording_ignores_filler_around_it() {
-    let r = scan([zero(), zero(), pack(0.0), pack(5.0), pack(10.0), zero()]);
+    let r = scan([vec![zero(), zero()], film(0, 10), vec![zero()]].concat());
     assert_eq!(r.recordings.len(), 1);
     let x = &r.recordings[0];
-    assert_eq!((x.start, x.end, x.packs), (2, 5, 3));
+    assert_eq!((x.start, x.end, x.packs), (2, 23, 21));
     assert!((x.seconds() - 10.0).abs() < 0.01);
 }
 
 #[test]
 fn a_clock_restart_begins_a_new_recording() {
-    let r = scan([pack(0.0), pack(60.0), pack(0.0), pack(30.0)]);
+    let r = scan([film(0, 60), film(0, 30)].concat());
     let v: Vec<_> = r.recordings.iter().map(|x| (x.start, x.end)).collect();
-    assert_eq!(v, [(0, 2), (2, 4)]);
+    assert_eq!(v, [(0, 121), (121, 182)]);
 }
 
 #[test]
 fn an_unreadable_hole_does_not_split_a_recording() {
-    let r = scan([pack(0.0), pack(1.0), zero(), zero(), pack(20.0)]);
+    let r = scan([film(0, 10), vec![zero(), zero()], film(20, 30)].concat());
     assert_eq!(r.recordings.len(), 1);
-    assert_eq!(r.recordings[0].packs, 3);
+    assert_eq!(r.recordings[0].packs, 42);
 }
 
 #[test]
 fn menu_fragments_are_reported_but_not_kept() {
-    let r = scan([pack(0.0), pack(60.0), pack(0.0), pack(0.05)]);
+    let r = scan([film(0, 60), vec![pack(0.0), pack(0.05)]].concat());
     assert_eq!((r.recordings.len(), r.dropped.len()), (1, 1));
+}
+
+/// Set på en rigtig disk: Menuens ur nåede kun 0,13 sekunder, før filmen begyndte.
+#[test]
+fn a_menu_shorter_than_a_blink_is_not_part_of_the_film() {
+    let r = scan([vec![pack(0.105), pack(0.129)], film(0, 30)].concat());
+    let v: Vec<_> = r.recordings.iter().map(|x| (x.start, x.end)).collect();
+    assert_eq!(v, [(2, 63)]);
+    assert_eq!(r.dropped.len(), 1);
+}
+
+/// Set på en rigtig disk: En løs sektor fra en gammel optagelse lå efter menuen,
+/// så uret sprang 3,5 timer frem.
+#[test]
+fn loose_sectors_far_apart_in_time_are_not_a_recording() {
+    let r = scan([vec![pack(0.0), pack(0.129), pack(12733.482)], film(0, 30)].concat());
+    let v: Vec<_> = r.recordings.iter().map(|x| (x.start, x.end)).collect();
+    assert_eq!(v, [(3, 64)]);
+    assert_eq!(r.dropped.len(), 1);
 }
 
 #[test]
